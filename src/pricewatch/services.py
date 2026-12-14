@@ -1,19 +1,16 @@
-"""Domain services implementing target management, price checks, and alert evaluation."""
+"""Domain services for target management, price checks, and alert evaluation."""
 
 from decimal import Decimal
-from typing import cast
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from pricewatch.client import QuoteFetcher
+from pricewatch.client import AwesomeAPIClient
 from pricewatch.models import PriceRecord, Target
 from pricewatch.schemas import AlertDirection, PriceCheckResponse, TargetCreate
 
 
 class TargetNotFoundError(Exception):
-    """Raised when a target ID does not exist in the database."""
-
     def __init__(self, target_id: int) -> None:
         self.target_id = target_id
         super().__init__(f"Target with id={target_id} was not found.")
@@ -25,14 +22,10 @@ def is_alert_triggered(
     target_price: Decimal,
     direction: AlertDirection,
 ) -> bool:
-    """Evaluate whether the current price satisfies the target alert condition."""
-    if direction == "below":
-        return current_price <= target_price
-    return current_price >= target_price
+    return current_price <= target_price if direction == "below" else current_price >= target_price
 
 
 def create_target(session: Session, payload: TargetCreate) -> Target:
-    """Persist a new monitored target in the database."""
     target = Target(
         pair=payload.pair,
         target_price=payload.target_price,
@@ -45,13 +38,11 @@ def create_target(session: Session, payload: TargetCreate) -> Target:
 
 
 def list_targets(session: Session) -> list[Target]:
-    """Return all registered targets ordered by creation ID."""
     stmt = select(Target).order_by(Target.id.asc())
     return list(session.scalars(stmt).all())
 
 
 def get_target_or_raise(session: Session, target_id: int) -> Target:
-    """Fetch a target by ID or raise TargetNotFoundError."""
     target = session.get(Target, target_id)
     if target is None:
         raise TargetNotFoundError(target_id)
@@ -60,18 +51,15 @@ def get_target_or_raise(session: Session, target_id: int) -> Target:
 
 async def check_target_price(
     session: Session,
-    quote_client: QuoteFetcher,
+    quote_client: AwesomeAPIClient,
     target_id: int,
 ) -> PriceCheckResponse:
-    """Fetch the live price for a target, persist a history record, and evaluate the alert."""
     target = get_target_or_raise(session, target_id)
     current_price = await quote_client.fetch_price(target.pair)
-
-    direction = cast(AlertDirection, target.direction)
     alert_triggered = is_alert_triggered(
         current_price=current_price,
         target_price=target.target_price,
-        direction=direction,
+        direction=target.direction,
     )
 
     record = PriceRecord(
@@ -88,7 +76,7 @@ async def check_target_price(
         target_id=target.id,
         pair=target.pair,
         target_price=target.target_price,
-        direction=direction,
+        direction=target.direction,
         current_price=record.price,
         alert_triggered=record.alert_triggered,
         checked_at=record.checked_at,
@@ -96,7 +84,6 @@ async def check_target_price(
 
 
 def get_target_history(session: Session, target_id: int) -> list[PriceRecord]:
-    """Return all recorded price checks for a target ordered from newest to oldest."""
     get_target_or_raise(session, target_id)
     stmt = (
         select(PriceRecord)

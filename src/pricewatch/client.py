@@ -1,7 +1,6 @@
-"""Asynchronous HTTP client for fetching live asset/currency quotes."""
+"""Asynchronous HTTP client for fetching live quotes from AwesomeAPI."""
 
 from decimal import Decimal, InvalidOperation
-from typing import Protocol
 
 import httpx
 
@@ -11,8 +10,6 @@ class QuoteClientError(Exception):
 
 
 class PairNotFoundError(QuoteClientError):
-    """Raised when the requested pair does not exist on the quote provider."""
-
     def __init__(self, pair: str) -> None:
         self.pair = pair
         super().__init__(f"Quote pair '{pair}' was not found by the provider.")
@@ -22,12 +19,31 @@ class QuoteProviderError(QuoteClientError):
     """Raised when the upstream quote provider fails or returns invalid data."""
 
 
-class QuoteFetcher(Protocol):
-    """Abstract interface for quote providers to simplify testing and swapping."""
+def _parse_bid_price(payload: object, pair: str) -> Decimal:
+    if not isinstance(payload, dict):
+        raise QuoteProviderError(f"Unexpected JSON payload structure for '{pair}'.")
 
-    async def fetch_price(self, pair: str) -> Decimal:
-        """Fetch the latest bid price for a currency/asset pair."""
-        ...
+    quote_data = payload.get(pair.replace("-", ""))
+    if not isinstance(quote_data, dict):
+        raise PairNotFoundError(pair)
+
+    raw_bid = quote_data.get("bid")
+    if isinstance(raw_bid, bool) or not isinstance(raw_bid, str | int | float):
+        raise QuoteProviderError(f"Missing or invalid 'bid' field in quote payload for '{pair}'.")
+
+    try:
+        price = Decimal(str(raw_bid))
+    except InvalidOperation as exc:
+        raise QuoteProviderError(
+            f"Invalid decimal price '{raw_bid}' returned for '{pair}'."
+        ) from exc
+
+    if not price.is_finite() or price <= Decimal("0"):
+        raise QuoteProviderError(
+            f"Non-positive or non-finite price '{raw_bid}' returned for '{pair}'."
+        )
+
+    return price
 
 
 class AwesomeAPIClient:
@@ -42,54 +58,33 @@ class AwesomeAPIClient:
         self._base_url = base_url.rstrip("/")
 
     async def fetch_price(self, pair: str) -> Decimal:
-        """Fetch the current bid price for a pair such as USD-BRL or BTC-BRL."""
         normalized_pair = pair.strip().upper()
         url = f"{self._base_url}/{normalized_pair}"
 
         try:
             response = await self._http_client.get(url)
         except httpx.TimeoutException as exc:
-            msg = f"Timed out while fetching quote for '{normalized_pair}'."
-            raise QuoteProviderError(msg) from exc
+            raise QuoteProviderError(
+                f"Timed out while fetching quote for '{normalized_pair}'."
+            ) from exc
         except httpx.HTTPError as exc:
-            msg = f"Network error while fetching quote for '{normalized_pair}': {exc}"
-            raise QuoteProviderError(msg) from exc
+            raise QuoteProviderError(
+                f"Network error while fetching quote for '{normalized_pair}': {exc}"
+            ) from exc
 
         if response.status_code == httpx.codes.NOT_FOUND:
             raise PairNotFoundError(normalized_pair)
 
         if response.is_error:
-            msg = f"Quote provider returned HTTP {response.status_code} for '{normalized_pair}'."
-            raise QuoteProviderError(msg)
+            raise QuoteProviderError(
+                f"Quote provider returned HTTP {response.status_code} for '{normalized_pair}'."
+            )
 
         try:
             payload: object = response.json()
         except ValueError as exc:
-            msg = f"Quote provider returned invalid JSON for '{normalized_pair}'."
-            raise QuoteProviderError(msg) from exc
+            raise QuoteProviderError(
+                f"Quote provider returned invalid JSON for '{normalized_pair}'."
+            ) from exc
 
-        if not isinstance(payload, dict):
-            msg = f"Unexpected JSON payload structure for '{normalized_pair}'."
-            raise QuoteProviderError(msg)
-
-        lookup_key = normalized_pair.replace("-", "")
-        quote_data = payload.get(lookup_key)
-        if not isinstance(quote_data, dict):
-            raise PairNotFoundError(normalized_pair)
-
-        raw_bid = quote_data.get("bid")
-        if not isinstance(raw_bid, str | int | float) or isinstance(raw_bid, bool):
-            msg = f"Missing or invalid 'bid' field in quote payload for '{normalized_pair}'."
-            raise QuoteProviderError(msg)
-
-        try:
-            price = Decimal(str(raw_bid))
-        except InvalidOperation as exc:
-            msg = f"Invalid decimal price '{raw_bid}' returned for '{normalized_pair}'."
-            raise QuoteProviderError(msg) from exc
-
-        if not price.is_finite() or price <= Decimal("0"):
-            msg = f"Non-positive or non-finite price '{raw_bid}' returned for '{normalized_pair}'."
-            raise QuoteProviderError(msg)
-
-        return price
+        return _parse_bid_price(payload, normalized_pair)

@@ -1,22 +1,21 @@
 """FastAPI application factory, lifespan management, and REST endpoints."""
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, Request, status
 from fastapi.responses import JSONResponse
-from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from pricewatch.client import AwesomeAPIClient, PairNotFoundError, QuoteFetcher, QuoteProviderError
+from pricewatch.client import AwesomeAPIClient, PairNotFoundError, QuoteProviderError
 from pricewatch.config import Settings, get_settings
 from pricewatch.database import create_db_engine, create_session_factory, init_db
+from pricewatch.models import PriceRecord, Target
 from pricewatch.schemas import (
-    HealthResponse,
     PriceCheckResponse,
     PriceRecordRead,
     TargetCreate,
@@ -32,65 +31,58 @@ from pricewatch.services import (
 
 
 @dataclass(slots=True)
-class AppResources:
-    """Shared runtime resources bound to the FastAPI application lifespan."""
-
-    settings: Settings
-    engine: Engine
+class _AppState:
     session_factory: sessionmaker[Session]
-    http_client: httpx.AsyncClient
-    quote_client: QuoteFetcher
+    quote_client: AwesomeAPIClient
 
 
-def _get_resources(request: Request) -> AppResources:
-    resources: object = getattr(request.app.state, "resources", None)
-    if not isinstance(resources, AppResources):
-        msg = "Application resources have not been initialized."
-        raise RuntimeError(msg)
-    return resources
+def _get_state(request: Request) -> _AppState:
+    state: object = getattr(request.app.state, "app", None)
+    if not isinstance(state, _AppState):
+        raise RuntimeError("Application state has not been initialized.")
+    return state
 
 
 def get_session(request: Request) -> Iterator[Session]:
-    """Provide a database session scoped to a single HTTP request."""
-    resources = _get_resources(request)
-    with resources.session_factory() as session:
+    with _get_state(request).session_factory() as session:
         yield session
 
 
-def get_quote_client(request: Request) -> QuoteFetcher:
-    """Provide the shared asynchronous quote client."""
-    return _get_resources(request).quote_client
+def get_quote_client(request: Request) -> AwesomeAPIClient:
+    return _get_state(request).quote_client
+
+
+def _make_error_handler(status_code: int) -> Callable[[Request, Exception], JSONResponse]:
+    def handler(_request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse(status_code=status_code, content={"detail": str(exc)})
+
+    return handler
 
 
 SessionDep = Annotated[Session, Depends(get_session)]
-QuoteClientDep = Annotated[QuoteFetcher, Depends(get_quote_client)]
+QuoteClientDep = Annotated[AwesomeAPIClient, Depends(get_quote_client)]
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    """Create and configure a Pricewatch FastAPI application instance."""
     resolved_settings = settings or get_settings()
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         engine = create_db_engine(resolved_settings.database_url)
         init_db(engine)
-        session_factory = create_session_factory(engine)
-        http_client = httpx.AsyncClient(timeout=resolved_settings.http_timeout_seconds)
-        quote_client = AwesomeAPIClient(
-            http_client=http_client,
-            base_url=resolved_settings.quote_api_base_url,
-        )
-        app_instance.state.resources = AppResources(
-            settings=resolved_settings,
-            engine=engine,
-            session_factory=session_factory,
-            http_client=http_client,
-            quote_client=quote_client,
-        )
         try:
-            yield
+            async with httpx.AsyncClient(
+                timeout=resolved_settings.http_timeout_seconds,
+            ) as http_client:
+                app_instance.state.app = _AppState(
+                    session_factory=create_session_factory(engine),
+                    quote_client=AwesomeAPIClient(
+                        http_client=http_client,
+                        base_url=resolved_settings.quote_api_base_url,
+                    ),
+                )
+                yield
         finally:
-            await http_client.aclose()
             engine.dispose()
 
     app_instance = FastAPI(
@@ -103,39 +95,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
-    @app_instance.exception_handler(TargetNotFoundError)
-    async def handle_target_not_found(
-        _request: Request,
-        exc: TargetNotFoundError,
-    ) -> JSONResponse:
-        return JSONResponse(
-            status_code=status.HTTP_404_NOT_FOUND,
-            content={"detail": str(exc)},
-        )
+    for exc_type, code in (
+        (TargetNotFoundError, status.HTTP_404_NOT_FOUND),
+        (PairNotFoundError, status.HTTP_404_NOT_FOUND),
+        (QuoteProviderError, status.HTTP_502_BAD_GATEWAY),
+    ):
+        app_instance.add_exception_handler(exc_type, _make_error_handler(code))
 
-    @app_instance.exception_handler(PairNotFoundError)
-    async def handle_pair_not_found(
-        _request: Request,
-        exc: PairNotFoundError,
-    ) -> JSONResponse:
-        return JSONResponse(
-            status_code=status.HTTP_404_NOT_FOUND,
-            content={"detail": str(exc)},
-        )
-
-    @app_instance.exception_handler(QuoteProviderError)
-    async def handle_quote_provider_error(
-        _request: Request,
-        exc: QuoteProviderError,
-    ) -> JSONResponse:
-        return JSONResponse(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            content={"detail": str(exc)},
-        )
-
-    @app_instance.get("/health", response_model=HealthResponse, tags=["Health"])
-    def healthcheck() -> HealthResponse:
-        return HealthResponse()
+    @app_instance.get("/health", tags=["Health"])
+    def healthcheck() -> dict[str, Literal["ok"]]:
+        return {"status": "ok"}
 
     @app_instance.post(
         "/targets",
@@ -143,18 +112,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         status_code=status.HTTP_201_CREATED,
         tags=["Targets"],
     )
-    def register_target(payload: TargetCreate, session: SessionDep) -> TargetRead:
-        target = create_target(session, payload)
-        return TargetRead.model_validate(target)
+    def register_target(payload: TargetCreate, session: SessionDep) -> Target:
+        return create_target(session, payload)
 
-    @app_instance.get(
-        "/targets",
-        response_model=list[TargetRead],
-        tags=["Targets"],
-    )
-    def get_targets(session: SessionDep) -> list[TargetRead]:
-        targets = list_targets(session)
-        return [TargetRead.model_validate(target) for target in targets]
+    @app_instance.get("/targets", response_model=list[TargetRead], tags=["Targets"])
+    def get_targets(session: SessionDep) -> list[Target]:
+        return list_targets(session)
 
     @app_instance.post(
         "/targets/{target_id}/check",
@@ -173,9 +136,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response_model=list[PriceRecordRead],
         tags=["Targets"],
     )
-    def target_history(target_id: int, session: SessionDep) -> list[PriceRecordRead]:
-        records = get_target_history(session, target_id)
-        return [PriceRecordRead.model_validate(record) for record in records]
+    def target_history(target_id: int, session: SessionDep) -> list[PriceRecord]:
+        return get_target_history(session, target_id)
 
     return app_instance
 
@@ -184,6 +146,5 @@ app = create_app()
 
 
 def run() -> None:
-    """Run the FastAPI server using Uvicorn."""
     settings = get_settings()
     uvicorn.run("pricewatch.main:app", host=settings.host, port=settings.port)
