@@ -1,21 +1,29 @@
-"""SQLAlchemy 2.0 ORM models for monitored targets and price check history."""
+"""SQLAlchemy 2.0 ORM models for monitored targets and price history."""
 
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, DateTime, Dialect, ForeignKey, String, TypeDecorator
+from sqlalchemy import DateTime, Dialect, ForeignKey, String, TypeDecorator
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from pricewatch.database import Base
+from pricewatch.schemas import AlertDirection
 
 
 def _utcnow() -> datetime:
-    """Return the current UTC timezone-aware timestamp."""
     return datetime.now(UTC)
 
 
+def _ensure_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 class UTCDateTime(TypeDecorator[datetime]):
-    """Persist timestamps in UTC and always return timezone-aware UTC datetimes."""
+    """Persist UTC timestamps and always return timezone-aware UTC datetimes."""
 
     impl = DateTime(timezone=True)
     cache_ok = True
@@ -25,22 +33,14 @@ class UTCDateTime(TypeDecorator[datetime]):
         value: datetime | None,
         dialect: Dialect,
     ) -> datetime | None:
-        if value is None:
-            return None
-        if value.tzinfo is None:
-            return value.replace(tzinfo=UTC)
-        return value.astimezone(UTC)
+        return _ensure_utc(value)
 
     def process_result_value(
         self,
         value: datetime | None,
         dialect: Dialect,
     ) -> datetime | None:
-        if value is None:
-            return None
-        if value.tzinfo is None:
-            return value.replace(tzinfo=UTC)
-        return value.astimezone(UTC)
+        return _ensure_utc(value)
 
 
 class ExactDecimal(TypeDecorator[Decimal]):
@@ -54,51 +54,41 @@ class ExactDecimal(TypeDecorator[Decimal]):
         value: Decimal | None,
         dialect: Dialect,
     ) -> str | None:
-        if value is None:
-            return None
-        return format(value, "f")
+        return None if value is None else format(value, "f")
 
     def process_result_value(
         self,
         value: str | None,
         dialect: Dialect,
     ) -> Decimal | None:
-        if value is None:
-            return None
-        return Decimal(value)
+        return None if value is None else Decimal(value)
 
 
 class Target(Base):
-    """Monitored asset/currency pair with a target price alert threshold."""
-
     __tablename__ = "targets"
 
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    pair: Mapped[str] = mapped_column(String(24), index=True, nullable=False)
-    target_price: Mapped[Decimal] = mapped_column(ExactDecimal(), nullable=False)
-    direction: Mapped[str] = mapped_column(String(8), default="below", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow, nullable=False)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    pair: Mapped[str] = mapped_column(String(24), index=True)
+    target_price: Mapped[Decimal] = mapped_column(ExactDecimal())
+    direction: Mapped[AlertDirection] = mapped_column(String(8), default="below")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
 
     price_records: Mapped[list["PriceRecord"]] = relationship(
         back_populates="target",
         cascade="all, delete-orphan",
-        order_by="desc(PriceRecord.checked_at), desc(PriceRecord.id)",
     )
 
 
 class PriceRecord(Base):
-    """Historical price snapshot collected for a monitored target."""
-
     __tablename__ = "price_records"
 
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(primary_key=True)
     target_id: Mapped[int] = mapped_column(
         ForeignKey("targets.id", ondelete="CASCADE"),
         index=True,
-        nullable=False,
     )
-    price: Mapped[Decimal] = mapped_column(ExactDecimal(), nullable=False)
-    alert_triggered: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    checked_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow, nullable=False)
+    price: Mapped[Decimal] = mapped_column(ExactDecimal())
+    alert_triggered: Mapped[bool] = mapped_column()
+    checked_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
 
     target: Mapped[Target] = relationship(back_populates="price_records")
